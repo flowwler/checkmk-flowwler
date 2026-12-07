@@ -1,0 +1,50 @@
+# flowwler configuration for the end-to-end test (tests/e2e/run_e2e.py).
+# Everything stays on loopback or in documentation address ranges, telemetry is
+# off and the daemon is started with -dry-run. The placeholders are filled in by the
+# test for each daemon instance.
+telemetry:
+  disabled: true
+netflow:
+  listen_addr: "[::]:${netflow_port}"
+  aggregation_window: 2s
+gobgp:
+  local_asn: 64500
+  router_id: "192.0.2.254"
+  listen_addresses: ["127.0.0.1"]
+  listen_port: ${bgp_port}
+  grpc_addr: "127.0.0.1:${grpc_port}"
+  # Nothing listens on these, so the sessions never establish.
+  peers:
+    - neighbor_address: "127.0.0.2"
+      peer_asn: 64501
+    - neighbor_address: "2001:db8::1"
+      peer_asn: 64501
+http:
+  listen_addr: "127.0.0.1:${http_port}"
+  auth:
+    api_key: "${api_key}"
+storage:
+  path: "${workdir}/flowwler-${http_port}.db"
+# Port 9 is closed: deliveries fail and nothing leaves the container.
+notifications:
+  targets:
+    - type: webhook
+      name: broken-hook
+      url: "http://127.0.0.1:9/"
+defaults:
+  hold_time: 15m
+  escalation:
+    - level: 1
+      condition:
+        bps: 1m
+      mitigation:
+        flowspec:
+          action: discard
+      escalate_after: 0s
+groups:
+  - name: alpha
+    subnets: ["203.0.113.0/24", "2001:db8:1::/48"]
+  - name: beta
+    subnets: ["198.51.100.0/24"]
+    url_subnets:
+      url: "http://127.0.0.1:${prefix_port}/prefixes.txt"

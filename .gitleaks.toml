@@ -1,0 +1,4 @@
+# Secret scan configuration for the "gitleaks" CI job. All default rules apply.
+
+[extend]
+useDefault = true

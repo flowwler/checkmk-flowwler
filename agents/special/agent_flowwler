@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""checkmk special agent for flowwler.
+
+Queries the flowwler REST API and outputs checkmk agent sections, one per
+monitored subsystem. All sections belong to the flowwler host; there is no
+piggyback data.
+
+Sections emitted (a section whose endpoint failed carries {"_fetch_failed": "<error>"}):
+  <<<flowwler_status:sep(0)>>>
+  <<<flowwler_routers:sep(0)>>>
+  <<<flowwler_bgp_peers:sep(0)>>>
+  <<<flowwler_notification_targets:sep(0)>>>
+  <<<flowwler_prefix_sources:sep(0)>>>
+  <<<flowwler_groups:sep(0)>>>
+  <<<flowwler_mitigations:sep(0)>>>
+"""
+
+import argparse
+import concurrent.futures
+import json
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Tuple
+
+REQUEST_TIMEOUT = 30
+
+# Key of the marker object emitted in place of a section payload when its
+# endpoint could not be fetched: {"_fetch_failed": "<error text>"}. The check
+# plugins turn it into UNKNOWN ("fetch failed") instead of "no entries".
+FETCH_FAILED_KEY = "_fetch_failed"
+
+# Key added to the flowwler_status payload carrying the /health result:
+# {"status": "ok"} or {"status": "unhealthy", "failing": [...]}.
+HEALTH_KEY = "_health"
+
+# (section name, API path)
+ENDPOINTS: List[Tuple[str, str]] = [
+    ("flowwler_status", "/api/v1/status"),
+    ("flowwler_routers", "/api/v1/routers"),
+    ("flowwler_bgp_peers", "/api/v1/bgp/peers"),
+    ("flowwler_notification_targets", "/api/v1/notifications/targets"),
+    ("flowwler_prefix_sources", "/api/v1/prefix-sources"),
+    ("flowwler_groups", "/api/v1/groups"),
+    ("flowwler_mitigations", "/api/v1/mitigations"),
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="checkmk special agent for flowwler")
+    parser.add_argument("--hostname", required=True, help="flowwler hostname or IP address")
+    parser.add_argument(
+        "--scheme", choices=["http", "https"], default="http", help="HTTP scheme (default: http)"
+    )
+    parser.add_argument("--port", type=int, default=9731, help="flowwler HTTP port (default: 9731)")
+    parser.add_argument(
+        "--no-tls-verify",
+        action="store_true",
+        help="Disable TLS certificate verification (https only; not recommended in production)",
+    )
+    key = parser.add_mutually_exclusive_group()
+    key.add_argument(
+        "--api-key",
+        default=None,
+        help="flowwler X-API-Key value, for manual runs only (visible in the process list)",
+    )
+    key.add_argument(
+        "--api-key-ref",
+        default=None,
+        metavar="ID:FILE",
+        help="API key reference into the checkmk password store, as passed by checkmk",
+    )
+    return parser.parse_args()
+
+
+def read_api_key(reference: str) -> str:
+    """Resolve "<id>:<password store file>" through the checkmk password store."""
+    # Only available inside a checkmk site, which is the only caller passing a reference.
+    from cmk.utils import password_store
+
+    password_id, separator, store_file = reference.partition(":")
+    if not separator:
+        raise ValueError("expected a reference of the form ID:FILE")
+    return password_store.lookup(Path(store_file), password_id)
+
+
+def fetch_json(
+    url: str,
+    headers: Dict[str, str],
+    opener: Callable[..., Any] = urllib.request.urlopen,
+    ssl_context: Any = None,
+) -> Any:
+    """Fetch and parse one JSON endpoint. Raises on any failure."""
+    request = urllib.request.Request(url)
+    request.headers.update(headers)
+    kwargs: Dict[str, Any] = {"timeout": REQUEST_TIMEOUT}
+    if ssl_context is not None:
+        kwargs["context"] = ssl_context
+    with opener(request, **kwargs) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def fetch_health(
+    url: str,
+    headers: Dict[str, str],
+    ssl_context: Any = None,
+) -> Dict[str, Any]:
+    """Fetch /health. HTTP 503 with a JSON object body means reachable but unhealthy.
+
+    Any other failure (connection error, 401, other non-2xx, 503 without a
+    JSON object body) is raised.
+    """
+    try:
+        health = fetch_json(url, headers, ssl_context=ssl_context)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 503:
+            raise
+        try:
+            health = json.loads(exc.read().decode("utf-8"))
+        except (ValueError, OSError):
+            raise exc from None
+        if not isinstance(health, dict):
+            raise exc from None
+    if not isinstance(health, dict):
+        return {"status": "ok"}
+    return health
+
+
+class CredentialsRejected(Exception):
+    """The API refused the request for lack of valid credentials."""
+
+
+def output_section(name: str, data: Any) -> None:
+    print(f"<<<{name}:sep(0)>>>")
+    print(json.dumps(data))
+
+
+def _fetch_endpoint(
+    base_url: str,
+    path: str,
+    headers: Dict[str, str],
+    ssl_context: Any,
+) -> Any:
+    """Fetch one monitoring endpoint, degrading to a failure marker on error."""
+    try:
+        return fetch_json(f"{base_url}{path}", headers, ssl_context=ssl_context)
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+            raise CredentialsRejected(f"{path}: {exc}") from exc
+        sys.stderr.write(f"WARNING: Failed to retrieve {path}: {exc}\n")
+        return {FETCH_FAILED_KEY: str(exc)}
+
+
+def _fetch_all(base_url: str, headers: Dict[str, str], ssl_context: Any) -> Dict[str, Any]:
+    """Fetch all monitoring endpoints, keyed by section name."""
+    # Concurrent so slow endpoints cannot sum past checkmk's agent timeout;
+    # executor.map keeps ENDPOINTS order.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ENDPOINTS)) as executor:
+        fetched = executor.map(
+            lambda endpoint: _fetch_endpoint(base_url, endpoint[1], headers, ssl_context),
+            ENDPOINTS,
+        )
+        return {name: data for (name, _path), data in zip(ENDPOINTS, fetched)}
+
+
+def main() -> int:
+    args = parse_args()
+    base_url = f"{args.scheme}://{args.hostname}:{args.port}"
+    api_key = args.api_key
+    if args.api_key_ref:
+        try:
+            api_key = read_api_key(args.api_key_ref)
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"ERROR: Cannot read the API key from the password store: {exc}\n")
+            return 1
+    headers = {"X-API-Key": api_key} if api_key else {}
+
+    ssl_context = None
+    if args.scheme == "https" and args.no_tls_verify:
+        import ssl
+
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
+
+    try:
+        health = fetch_health(f"{base_url}/health", headers, ssl_context=ssl_context)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"ERROR: Cannot reach flowwler at {base_url}: {exc}\n")
+        return 1
+
+    try:
+        results = _fetch_all(base_url, headers, ssl_context)
+    except CredentialsRejected as exc:
+        sys.stderr.write(f"ERROR: flowwler at {base_url} rejected the credentials: {exc}\n")
+        return 1
+
+    status = results["flowwler_status"]
+    if isinstance(status, dict):
+        results["flowwler_status"] = {**status, HEALTH_KEY: health}
+
+    for section_name, _path in ENDPOINTS:
+        output_section(section_name, results[section_name])
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
