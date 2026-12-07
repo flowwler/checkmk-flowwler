@@ -6,6 +6,9 @@ The plugin polls flowwler's REST API and reports daemon health and active mitiga
 checkmk services. It does not provide traffic-rate time series or attack history; use
 flowwler's Prometheus `/metrics` endpoint for those.
 
+Download the package from the [checkmk Exchange](https://exchange.checkmk.com/p/flowwler) or from
+the [releases page](https://github.com/flowwler/checkmk-flowwler/releases).
+
 ## Requirements
 
 | Component | Minimum version |
