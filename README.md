@@ -131,7 +131,8 @@ Target**/**Prefix Source**/**Group** service per entity flowwler currently knows
 ## Versions
 
 Releases use calendar versioning, `vYY.MM.XX` (year, month, number within the month), for
-example `v26.12.01`. The package version is the tag without the `v`. Each release on GitHub
+example `v26.12.02`. The package version is the tag without the `v` and without leading zeros
+(`26.12.2`), as semantic versioning requires. Each release on GitHub
 has the `.mkp` file attached.
 
 ## Building from source

@@ -50,7 +50,7 @@ PACKAGE_INFO: dict = {
     },
     "name": "flowwler",
     "title": "flowwler",
-    "version": "26.12.01",
+    "version": "26.12.2",
     "version.min_required": "2.3.0p52",
     "version.packaged": "2.3.0p52",
     "version.usable_until": None,
