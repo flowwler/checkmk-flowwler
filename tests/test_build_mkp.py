@@ -26,9 +26,9 @@ def test_manifest_field_is_a_string(field):
     assert isinstance(build_mkp.PACKAGE_INFO[field], str)
 
 
-def test_version_is_calver():
-    """Releases are tagged vYY.MM.XX, with leading zeros."""
-    assert re.fullmatch(r"\d{2}\.(0[1-9]|1[0-2])\.\d{2}", build_mkp.PACKAGE_INFO["version"])
+def test_version_is_semantic_calver():
+    """YY.M.X: the checkmk Exchange wants semantic versions, so no leading zeros."""
+    assert re.fullmatch(r"[1-9]\d\.([1-9]|1[0-2])\.(0|[1-9]\d?)", build_mkp.PACKAGE_INFO["version"])
 
 
 @pytest.mark.parametrize("field", ["version.min_required", "version.packaged"])
